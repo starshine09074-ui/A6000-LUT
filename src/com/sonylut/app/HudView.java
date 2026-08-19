@@ -23,6 +23,7 @@ public class HudView extends View {
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rf = new RectF();
     private int afState = AF_CLEAR;
+    private int magLevel = 0; // 对焦放大档位（0=不显示）
 
     // 合焦后 1.5 秒自动消隐
     private final Runnable afHide = new Runnable() {
@@ -48,8 +49,23 @@ public class HudView extends View {
         invalidate();
     }
 
+    /** 对焦放大档位指示（0=不显示，1/2=显示 MAG×N）。 */
+    public void setMagLevel(int level) {
+        magLevel = level;
+        invalidate();
+    }
+
     @Override
     protected void onDraw(Canvas cv) {
+        // 对焦放大指示（左上角）
+        if (magLevel > 0) {
+            p.setColor(0xFFFFFFFF);
+            p.setStyle(Paint.Style.FILL);
+            p.setTextSize(getHeight() * 0.04f);
+            p.setFakeBoldText(true);
+            cv.drawText("MAG ×" + magLevel, 8, getHeight() * 0.06f, p);
+            p.setFakeBoldText(false);
+        }
         if (afState == AF_CLEAR) {
             return;
         }

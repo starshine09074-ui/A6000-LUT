@@ -1,12 +1,15 @@
 package com.sonylut.app;
 
 import android.app.Activity;
+import android.content.SharedPreferences;
 import android.hardware.Camera;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
+import android.util.Pair;
 import android.view.KeyEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -14,6 +17,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.sony.scalar.hardware.CameraEx;
 
@@ -70,6 +74,80 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
     private static final int SCAN_DIAL2_CCW = 529;
     private static final int SCAN_UP = 103;
     private static final int SCAN_DOWN = 108;
+    // ScalarInput（OpenMemories）：各机型实体键 scan 共用同一套常量
+    private static final int SCAN_C1 = 622;           // ISV_KEY_CUSTOM1
+    private static final int SCAN_C2 = 623;           // ISV_KEY_CUSTOM2（A7R2 等）
+    private static final int SCAN_C3 = 659;           // ISV_KEY_CUSTOM3（A7R2 等）
+    private static final int SCAN_FN = 520;           // ISV_KEY_FN
+    private static final int SCAN_AEL = 532;          // ISV_KEY_AEL
+    private static final int SCAN_AF_ON = 533;        // ISV_KEY_AFMF（AF-ON 候选，真机确认）
+    private static final int SCAN_EXPAND_FOCUS = 607; // ISV_KEY_EXPAND_FOCUS（对焦放大逻辑键）
+    private static final int SCAN_SK2 = 513;          // ISV_KEY_SK2（部分机型 C4/副键候选）
+
+    // 对焦放大键：表驱动预置 + 按机型筛选（SharedPreferences 持久化 id）
+    private static final String PREFS_NAME = "lut_prefs";
+    private static final String PREF_MAG_KEY = "mag_key_id";
+    private static final String MAG_KEY_C1 = "C1";
+    private static final String MAG_KEY_CENTER = "CENTER";
+    private static final String MAG_KEY_DELETE = "DELETE";
+
+    /**
+     * 可绑定为「对焦放大」的逻辑键。scan/keyCode 任一匹配即触发；
+     * CENTER 无可靠 scan，走 KEYCODE_DPAD_CENTER/ENTER 专用路径。
+     */
+    private static final class MagKeyDef {
+        final String id;
+        final String label;
+        final int scan;     // -1 = 不用 scan
+        final int keyCode;  // -1 = 不用 keyCode
+
+        MagKeyDef(String id, String label, int scan, int keyCode) {
+            this.id = id;
+            this.label = label;
+            this.scan = scan;
+            this.keyCode = keyCode;
+        }
+
+        boolean matches(int scanCode, int code) {
+            if (scan >= 0 && scan == scanCode) {
+                return true;
+            }
+            if (keyCode >= 0 && keyCode == code) {
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /** 全量目录（跨机型 scan 常量）；菜单展示用机型子集。 */
+    private static final MagKeyDef[] MAG_KEY_CATALOG = new MagKeyDef[] {
+        new MagKeyDef("C1", "C1", SCAN_C1, -1),
+        new MagKeyDef("C2", "C2", SCAN_C2, -1),
+        new MagKeyDef("C3", "C3", SCAN_C3, -1),
+        new MagKeyDef("AF_ON", "AF-ON(未验证)", SCAN_AF_ON, -1),
+        new MagKeyDef("AEL", "AEL", SCAN_AEL, -1),
+        new MagKeyDef("FN", "Fn", SCAN_FN, -1),
+        new MagKeyDef("EXPAND", "对焦放大键", SCAN_EXPAND_FOCUS, -1),
+        new MagKeyDef("SK2", "SK2/C4?", SCAN_SK2, -1),
+        new MagKeyDef(MAG_KEY_CENTER, "中央键", -1, -1), // 专用路径
+        new MagKeyDef(MAG_KEY_DELETE, "删除键", SCAN_DELETE, KeyEvent.KEYCODE_DEL),
+    };
+
+    // 机型预置 id 列表（顺序=菜单顺序）。未知机型用扩展表，便于 A7 系开箱可用。
+    private static final String[] MAG_IDS_A6000 = new String[] {
+        "C1", MAG_KEY_CENTER, MAG_KEY_DELETE
+    };
+    private static final String[] MAG_IDS_A7RM2 = new String[] {
+        "C1", "C2", "C3", "AEL", "FN", "EXPAND",
+        MAG_KEY_CENTER, MAG_KEY_DELETE
+        // AF_ON(scan 533=ISV_KEY_AFMF) 未真机确认，暂不进正式菜单；
+        // 真机 keyDown 日志确认后再加。SK2/C4 映射因固件而异，默认不进菜单
+    };
+    private static final String[] MAG_IDS_EXTENDED = new String[] {
+        "C1", "C2", "C3", "AF_ON", "AEL", "FN", "EXPAND", "SK2",
+        MAG_KEY_CENTER, MAG_KEY_DELETE
+        // AF_ON/SK2 为实验性候选，真机确认前标注「未验证」
+    };
 
     private SurfaceHolder surfaceHolder;
     private TextView topBar, lutListView, bottomHint;
@@ -116,6 +194,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
     private LutParams baseParams;    // 当前 LUT 的 100% 参数（OFF 时为 null）
     private int applySeq = 0;        // 应用请求序号（防抖）
 
+    // 对焦放大状态（PreviewMagnification，仅预览放大，不改对焦模式）
+    private int magLevel = 0;            // 0=关 1=×1 2=×2
+    private volatile boolean magnifying = false;
+    private volatile boolean magnifyTransition = false; // 切换期间抑制 watchdog kick
+    // 机型是否支持 PreviewMagnification 私有 API（open 成功后确认；
+    // 不支持时降级：禁用放大键/菜单，基础预览不受影响）F2
+    private volatile boolean magnifySupported = true;
+    private String magKeyId = MAG_KEY_C1; // 当前放大键绑定
+    private MagKeyDef[] magKeyChoices = new MagKeyDef[0]; // 当前机型可选列表
+    private String deviceProfile = "A6000"; // 键表配置名（日志/提示）
+    private TextView magMenuView;       // 放大键设置菜单 overlay
+    private boolean magMenuOpen = false;
+    private int magMenuSel = 0;         // 菜单高亮项
+    // 中央键长按检测（列表收起时长按打开设置菜单）
+    private boolean centerDown = false;
+    private boolean centerLongFired = false;
+    private final Runnable centerLongPress = new Runnable() {
+        public void run() {
+            if (centerDown && !centerLongFired) {
+                centerLongFired = true;
+                openMagMenu();
+            }
+        }
+    };
+
     // 启动预计算状态
     private boolean startupComputing = false;
     private int startupTotal = 0;
@@ -146,7 +249,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
         lutListView = (TextView) findViewById(R.id.lutList);
         bottomHint = (TextView) findViewById(R.id.bottomHint);
         hud = (HudView) findViewById(R.id.hud);
-        bottomHint.setText("拨轮1:选择  拨轮2:强度  确认:选定  删除:关闭  MENU:退出");
+        magMenuView = (TextView) findViewById(R.id.magMenu);
+        initMagKeyChoices();
+        loadMagKey();
+        updateMagHint();
 
         HandlerThread t = new HandlerThread("lut-worker");
         t.start();
@@ -241,6 +347,36 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
                     });
                 }
             });
+            // 对焦放大监听：注册独立 try/catch——部分机型/固件不支持该私有 API，
+            // 失败时降级（禁用放大、继续预览），不拖垮基础取景（F2）
+            try {
+                camera.setPreviewMagnificationListener(
+                        new CameraEx.PreviewMagnificationListener() {
+                    public void onChanged(boolean on, int magnification, int level,
+                            Pair position, CameraEx c) {
+                        final boolean fOn = on;
+                        final int fLevel = level;
+                        mainHandler.post(new Runnable() {
+                            public void run() {
+                                magnifying = fOn;
+                                magLevel = fOn ? fLevel : 0;
+                                magnifyTransition = false;
+                                hud.setMagLevel(magLevel);
+                                updateMagHint();
+                            }
+                        });
+                    }
+                    public void onInfoUpdated(boolean on, Pair position, CameraEx c) {
+                        // 位置更新：仅记录，不碰 HAL
+                    }
+                });
+                magnifySupported = true;
+            } catch (Throwable t2) {
+                Log.e(TAG, "setPreviewMagnificationListener failed, magnify disabled", t2);
+                prepLog("magnify unsupported: " + t2);
+                magnifySupported = false;
+                // 不 return、不 release：放大是增强能力，基础预览继续
+            }
         } catch (Throwable t) {
             Log.e(TAG, "CameraEx.open failed", t);
             prepLog("CameraEx.open failed " + t);
@@ -274,9 +410,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
         // 另起 2.5s 看门狗：shutdown 就算卡死在 HAL 里，进程也会被无条件杀掉，
         // 内核回收 camera fd——用户看到秒退而不是黑屏。
         final boolean wasPreviewing = previewStarted;
+        final boolean wasMagnifying = magnifying;
         Thread t = new Thread("sonylut-shutdown") {
             public void run() {
-                shutdownCamera(finishing, wasPreviewing);
+                shutdownCamera(finishing, wasPreviewing, wasMagnifying);
             }
         };
         shutdownThread = t;
@@ -323,6 +460,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
         surfaceCbAdded = false;
         lastAfStatus = 0;
         hud.setAfState(HudView.AF_CLEAR);
+        hud.setMagLevel(0);
+        magnifying = false;
+        magLevel = 0;
+        magnifyTransition = false;
+        centerDown = false;
+        if (magMenuOpen) {
+            closeMagMenu();
+        }
         super.onPause();
         Log.i(TAG, "onPause done (cleanup async)");
         prepLog("pause dispatched finishing=" + finishing);
@@ -331,7 +476,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
     /** 相机清理（独立 shutdown 线程，可阻塞，finishing 时有看门狗兜底）：
      *  清管线 → stopPreview → release。exitAfter=true 做完杀进程。
      *  全程持 camLock，与其它线程的 HAL 调用互斥（v0.3.1 退出卡几秒事故）。 */
-    private void shutdownCamera(boolean exitAfter, boolean wasPreviewing) {
+    private void shutdownCamera(boolean exitAfter, boolean wasPreviewing,
+            boolean wasMagnifying) {
         long t0 = System.currentTimeMillis();
         Log.i(TAG, "shutdown begin");
         prepLog("shutdown begin");
@@ -362,6 +508,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
             // 退出前清掉伽马管线，让机内应用接手时 ISP 是干净状态。
             // writePipeline 内部会再拿 camLock——ReentrantLock 可重入，安全。
             if (camera != null) {
+                // 幂等停止放大（在 stopPreview/release 前）
+                // 用启动线程前捕获的 wasMagnifying，避免与 UI 清状态竞态（F3）
+                if (wasMagnifying || magnifying) {
+                    stopMagnifyInternal();
+                }
                 writePipeline(null);
                 Log.i(TAG, "pipeline cleared @shutdown +" + rel(t0) + "ms");
                 if (wasPreviewing) {
@@ -554,6 +705,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
             if (startupComputing || takingPicture) {
                 // 预计算/拍照中不判定（帧路径不同），顺延一轮再看——
                 // 注意必须重排保持链存活，预计算可能跑好几秒
+                mainHandler.postDelayed(this, 1500);
+                return;
+            }
+            // 放大中/切换中不判定黑取景（帧路径不同），避免 kick 打断放大
+            if (magnifying || magnifyTransition) {
                 mainHandler.postDelayed(this, 1500);
                 return;
             }
@@ -1084,6 +1240,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
             if (camera == null || pausing) {
                 return;
             }
+            // 放大中先停止放大再拍照（有界，不等回调）
+            if (magnifying) {
+                stopMagnifyInternal();
+                hud.setMagLevel(0);
+                updateMagHint();
+            }
             takingPicture = true;
             captureDraining = true;
             Log.i(TAG, "capture drain begin (shutter)");
@@ -1424,6 +1586,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
         int scan = event.getScanCode();
         Log.i(TAG, "keyDown: code=" + code + " scan=" + scan);
 
+        // 放大键设置菜单打开时：上下选择，中央确认，删除/MENU 关闭（不退出）
+        if (magMenuOpen) {
+            if (scan == SCAN_MENU || code == KeyEvent.KEYCODE_MENU
+                    || scan == SCAN_DELETE || code == KeyEvent.KEYCODE_DEL) {
+                closeMagMenu();
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                confirmMagKey();
+                return true;
+            }
+            boolean mPrev = (scan == SCAN_DIAL1_CCW || scan == SCAN_UP);
+            boolean mNext = (scan == SCAN_DIAL1_CW || scan == SCAN_DOWN);
+            if (mPrev || mNext) {
+                int n = magKeyChoices.length;
+                if (n > 0) {
+                    magMenuSel = (magMenuSel + (mNext ? 1 : n - 1)) % n;
+                    refreshMagMenu();
+                }
+                return true;
+            }
+            return true; // 菜单打开时吞掉其余按键
+        }
+
         if (scan == SCAN_MENU || code == KeyEvent.KEYCODE_MENU) {
             exitProperly();
             return true;
@@ -1431,6 +1617,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
         if (startupComputing) {
             return true; // 预计算期间吞掉其余按键
         }
+        // 表驱动放大键（CENTER 走专用路径，此处跳过）
+        if (!MAG_KEY_CENTER.equals(magKeyId) && isBoundMagKey(scan, code)) {
+            if (event.getRepeatCount() == 0) {
+                cycleMagnify();
+            }
+            return true;
+        }
+        // 删除键原功能（关闭 LUT）：仅当删除键不是放大键时
         if (scan == SCAN_DELETE || code == KeyEvent.KEYCODE_DEL) {
             selection = 0;
             browsing = false;
@@ -1452,6 +1646,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
             try {
                 if (camera == null || pausing) {
                     return true;
+                }
+                // 放大中先停止放大再对焦
+                if (magnifying) {
+                    stopMagnifyInternal();
+                    hud.setMagLevel(0);
+                    updateMagHint();
                 }
                 // 实测：HAL 合焦锁定后必须 cancelAutoFocus 才能再次 autoFocus
                 if (lastAfStatus == CameraEx.AutoFocusDoneListener.STATUS_LOCK
@@ -1517,9 +1717,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
                 browsing = false; // 选定，收起列表
                 refreshListView();
             } else {
-                browsing = true;
-                selection = appliedIndex;
-                refreshListView();
+                // 列表收起：启动长按检测（600ms），短按在 onKeyUp 处理
+                if (event.getRepeatCount() == 0) {
+                    centerDown = true;
+                    centerLongFired = false;
+                    mainHandler.removeCallbacks(centerLongPress);
+                    mainHandler.postDelayed(centerLongPress, 600);
+                }
             }
             return true;
         }
@@ -1552,13 +1756,35 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
     public boolean onKeyUp(int keyCode, KeyEvent event) {
         int scan = event.getScanCode();
         int code = event.getKeyCode();
+        // 中央键短按：列表收起时，放大键=中央则循环放大，否则展开列表
+        if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+            if (magMenuOpen || browsing) {
+                return true; // 已在 onKeyDown 处理
+            }
+            if (centerDown) {
+                centerDown = false;
+                mainHandler.removeCallbacks(centerLongPress);
+                if (!centerLongFired) {
+                    if (MAG_KEY_CENTER.equals(magKeyId)) {
+                        cycleMagnify();
+                    } else {
+                        browsing = true;
+                        selection = appliedIndex;
+                        refreshListView();
+                    }
+                }
+            }
+            return true;
+        }
         if (scan == SCAN_MENU || scan == SCAN_DELETE || scan == SCAN_S1 || scan == SCAN_S2
                 || scan == SCAN_S1_UP
+                || scan == SCAN_C1 || scan == SCAN_C2 || scan == SCAN_C3
+                || scan == SCAN_FN || scan == SCAN_AEL || scan == SCAN_AF_ON
+                || scan == SCAN_EXPAND_FOCUS || scan == SCAN_SK2
                 || scan == SCAN_DIAL1_CW || scan == SCAN_DIAL1_CCW
                 || scan == SCAN_DIAL2_CW || scan == SCAN_DIAL2_CCW
                 || scan == SCAN_UP || scan == SCAN_DOWN
                 || code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_DEL
-                || code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER
                 || code == 0) {
             return true;
         }
@@ -1575,6 +1801,246 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback,
                 }
             }
         }, 400);
+    }
+
+    // ---------------- 对焦放大（PreviewMagnification） ----------------
+
+    /** 循环放大档位：关→×1→×2→关。主线程 tryLock，不阻塞 UI。 */
+    private void cycleMagnify() {
+        if (camera == null || pausing || takingPicture) {
+            return;
+        }
+        if (!magnifySupported) {
+            Toast.makeText(this, "此机型不支持对焦放大", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!camLock.tryLock()) {
+            Log.w(TAG, "cycleMagnify: camLock busy, skip");
+            return;
+        }
+        try {
+            if (camera == null || pausing) {
+                return;
+            }
+            magnifyTransition = true;
+            try {
+                if (magLevel == 0) {
+                    magLevel = 1;
+                } else if (magLevel == 1) {
+                    magLevel = 2;
+                } else {
+                    magLevel = 0;
+                }
+                if (magLevel == 0) {
+                    stopMagnifyInternal();
+                } else {
+                    try {
+                        Pair pos = new Pair(Integer.valueOf(0), Integer.valueOf(0));
+                        camera.setPreviewMagnification(magLevel, pos);
+                        magnifying = true;
+                        Log.i(TAG, "setPreviewMagnification level=" + magLevel);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "setPreviewMagnification failed", t);
+                        magLevel = 0;
+                        magnifying = false;
+                    }
+                }
+            } finally {
+                magnifyTransition = false;
+            }
+        } finally {
+            camLock.unlock();
+        }
+        hud.setMagLevel(magLevel);
+        updateMagHint();
+    }
+
+    /** 停止放大（调用方持 camLock）。幂等，不做 UI 更新。 */
+    private void stopMagnifyInternal() {
+        if (camera != null) {
+            try {
+                camera.stopPreviewMagnification();
+                Log.i(TAG, "stopPreviewMagnification");
+            } catch (Throwable t) {
+                Log.e(TAG, "stopPreviewMagnification failed", t);
+            }
+        }
+        magLevel = 0;
+        magnifying = false;
+    }
+
+    /** 底部提示：显示放大键绑定与放大状态。 */
+    private void updateMagHint() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("拨轮1:选择 拨轮2:强度 确认:选定 删除:关闭 MENU:退出");
+        if (!magnifySupported) {
+            sb.append("  放大:不支持");
+        } else {
+            sb.append("  放大键:").append(magKeyLabel());
+            if (magnifying) {
+                sb.append("  [放大×").append(magLevel).append("]");
+            }
+        }
+        bottomHint.setText(sb.toString());
+    }
+
+    private String magKeyLabel() {
+        MagKeyDef d = findMagKeyDef(magKeyId);
+        return d != null ? d.label : magKeyId;
+    }
+
+    /** 当前绑定键是否匹配本次按键（不含 CENTER 专用路径）。 */
+    private boolean isBoundMagKey(int scan, int code) {
+        MagKeyDef d = findMagKeyDef(magKeyId);
+        return d != null && d.matches(scan, code);
+    }
+
+    private MagKeyDef findMagKeyDef(String id) {
+        if (id == null) {
+            return null;
+        }
+        for (int i = 0; i < MAG_KEY_CATALOG.length; i++) {
+            if (id.equals(MAG_KEY_CATALOG[i].id)) {
+                return MAG_KEY_CATALOG[i];
+            }
+        }
+        return null;
+    }
+
+    private MagKeyDef findMagKeyInChoices(String id) {
+        if (id == null || magKeyChoices == null) {
+            return null;
+        }
+        for (int i = 0; i < magKeyChoices.length; i++) {
+            if (id.equals(magKeyChoices[i].id)) {
+                return magKeyChoices[i];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 按 Build.MODEL 选预置键表。加新机型：扩 MAG_IDS_* + 此处分支即可。
+     * 识别失败用扩展表（含 C2/C3…），避免 A7 系只有三项可选。
+     */
+    private void initMagKeyChoices() {
+        String model = "";
+        try {
+            model = Build.MODEL != null ? Build.MODEL : "";
+        } catch (Throwable t) {
+            model = "";
+        }
+        String m = model.toUpperCase();
+        String[] ids;
+        if (m.indexOf("ILCE-6000") >= 0 || m.indexOf("A6000") >= 0) {
+            deviceProfile = "A6000";
+            ids = MAG_IDS_A6000;
+        } else if (m.indexOf("ILCE-7RM2") >= 0 || m.indexOf("A7RM2") >= 0
+                || m.indexOf("A7R2") >= 0 || m.indexOf("ILCE-7R2") >= 0) {
+            deviceProfile = "A7RM2";
+            ids = MAG_IDS_A7RM2;
+        } else {
+            // 其它 PMCA：给扩展表；日志里 MODEL 便于以后加精确分支
+            deviceProfile = "EXTENDED";
+            ids = MAG_IDS_EXTENDED;
+        }
+        ArrayList list = new ArrayList();
+        for (int i = 0; i < ids.length; i++) {
+            MagKeyDef d = findMagKeyDef(ids[i]);
+            if (d != null) {
+                list.add(d);
+            }
+        }
+        if (list.isEmpty()) {
+            list.add(findMagKeyDef(MAG_KEY_C1));
+        }
+        magKeyChoices = (MagKeyDef[]) list.toArray(new MagKeyDef[list.size()]);
+        Log.i(TAG, "magKey profile=" + deviceProfile + " model=" + model
+                + " choices=" + magKeyChoices.length);
+    }
+
+    private void loadMagKey() {
+        try {
+            SharedPreferences sp = getSharedPreferences(PREFS_NAME, 0);
+            magKeyId = sp.getString(PREF_MAG_KEY, MAG_KEY_C1);
+        } catch (Throwable t) {
+            magKeyId = MAG_KEY_C1;
+        }
+        // 旧机 prefs 或他机迁入：不在当前机型列表则回退 C1
+        if (findMagKeyInChoices(magKeyId) == null) {
+            Log.w(TAG, "magKeyId " + magKeyId + " not in profile "
+                    + deviceProfile + ", fallback C1");
+            magKeyId = MAG_KEY_C1;
+        }
+    }
+
+    private void saveMagKey() {
+        try {
+            SharedPreferences sp = getSharedPreferences(PREFS_NAME, 0);
+            SharedPreferences.Editor ed = sp.edit();
+            ed.putString(PREF_MAG_KEY, magKeyId);
+            ed.commit();
+        } catch (Throwable t) {
+            Log.e(TAG, "saveMagKey failed", t);
+        }
+    }
+
+    // ---------------- 放大键设置菜单 ----------------
+
+    private void openMagMenu() {
+        if (!magnifySupported) {
+            Toast.makeText(this, "此机型不支持对焦放大", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        magMenuOpen = true;
+        magMenuSel = magKeyIdToIndex(magKeyId);
+        refreshMagMenu();
+        magMenuView.setVisibility(View.VISIBLE);
+    }
+
+    private void closeMagMenu() {
+        magMenuOpen = false;
+        magMenuView.setVisibility(View.GONE);
+    }
+
+    private void confirmMagKey() {
+        magKeyId = magKeyIndexToId(magMenuSel);
+        saveMagKey();
+        closeMagMenu();
+        Toast.makeText(this, "放大键: " + magKeyLabel()
+                + " [" + deviceProfile + "]", Toast.LENGTH_SHORT).show();
+        updateMagHint();
+    }
+
+    private void refreshMagMenu() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("对焦放大键 (").append(deviceProfile).append(")\n\n");
+        for (int i = 0; i < magKeyChoices.length; i++) {
+            sb.append(i == magMenuSel ? "> " : "  ");
+            sb.append(magKeyChoices[i].label);
+            if (MAG_KEY_C1.equals(magKeyChoices[i].id)) {
+                sb.append("（默认）");
+            }
+            sb.append('\n');
+        }
+        sb.append("\n上下:选择  确认:选定  删除/MENU:关闭");
+        magMenuView.setText(sb.toString());
+    }
+
+    private int magKeyIdToIndex(String id) {
+        for (int i = 0; i < magKeyChoices.length; i++) {
+            if (magKeyChoices[i].id.equals(id)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    private String magKeyIndexToId(int idx) {
+        if (idx < 0 || idx >= magKeyChoices.length) {
+            return MAG_KEY_C1;
+        }
+        return magKeyChoices[idx].id;
     }
 
     /** LVG 的正统退出：先 DAConnectionManager.finish() 让系统接管显示。 */

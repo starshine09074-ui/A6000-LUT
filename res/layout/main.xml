@@ -46,6 +46,20 @@
         android:textColor="#FFB0B0B0"
         android:textSize="11sp" />
 
+    <!-- 对焦放大键设置菜单（长按中央键打开） -->
+    <TextView
+        android:id="@+id/magMenu"
+        android:layout_width="fill_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="#CC000000"
+        android:gravity="center"
+        android:lineSpacingMultiplier="1.5"
+        android:padding="18dp"
+        android:textColor="#FFFFFFFF"
+        android:textSize="16sp"
+        android:visibility="gone" />
+
     <!-- AF 对焦框覆盖层（全屏透明，仅对焦时画框） -->
     <com.sonylut.app.HudView
         android:id="@+id/hud"
